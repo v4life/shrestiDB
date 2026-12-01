@@ -822,11 +822,11 @@ fn get_studio_html(wal_path: &str, demo_mode: bool) -> String {
         <div class="editor-card">
           <div class="editor-toolbar">
             <div class="query-templates">
-              <button class="template-btn" onclick="setQuery('SELECT * FROM accounts;')">SELECT accounts</button>
-              <button class="template-btn" onclick="setQuery('CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT, balance FLOAT);')">CREATE TABLE</button>
-              <button class="template-btn" onclick="setQuery('INSERT INTO accounts VALUES (4, \'Diana\', 4200.0);')">INSERT</button>
-              <button class="template-btn" onclick="setQuery('SELECT count(*) FROM accounts;')">COUNT(*)</button>
-              <button class="template-btn" onclick="setQuery('ANALYZE accounts;')">ANALYZE</button>
+              <button class="template-btn" onclick="setQuery('SELECT * FROM accounts;')">All Accounts</button>
+              <button class="template-btn" onclick="setQuery('SELECT a.username, p.name, o.quantity FROM orders o JOIN accounts a ON o.account_id = a.id JOIN products p ON o.product_id = p.id;')">3-Table Join</button>
+              <button class="template-btn" onclick="setQuery('SELECT count(*), sum(balance), avg(balance) FROM accounts WHERE balance > 2000;')">Aggregates + Filter</button>
+              <button class="template-btn" onclick="setQuery('INSERT INTO accounts VALUES (6, \'frank\', 6400.0);')">Insert Row</button>
+              <button class="template-btn" onclick="setQuery('ANALYZE accounts;')">ANALYZE Stats</button>
             </div>
             <button class="btn" onclick="runQuery()">▶ Run SQL (⌘+Enter)</button>
           </div>
