@@ -97,6 +97,10 @@ fn seed_demo_database(executor: &Arc<QueryExecutor>) {
         "INSERT INTO orders VALUES (3, 2, 3, 5)",
         "INSERT INTO orders VALUES (4, 1, 4, 1)",
         "INSERT INTO orders VALUES (5, 5, 2, 2)",
+        "CREATE TABLE documents (id INT PRIMARY KEY, title TEXT, embedding VECTOR(3))",
+        "INSERT INTO documents VALUES (1, 'Deep Learning Systems', '[0.95, 0.10, 0.05]')",
+        "INSERT INTO documents VALUES (2, 'Database Kernel Internals', '[0.10, 0.90, 0.20]')",
+        "INSERT INTO documents VALUES (3, 'Learned Index Structures', '[0.85, 0.20, 0.15]')",
     ];
     for sql in &stmts {
         if let Err(e) = executor.execute_sql(sql) {
@@ -823,6 +827,7 @@ fn get_studio_html(wal_path: &str, demo_mode: bool) -> String {
           <div class="editor-toolbar">
             <div class="query-templates">
               <button class="template-btn" onclick="setQuery('SELECT * FROM accounts;')">All Accounts</button>
+              <button class="template-btn" onclick="setQuery('SELECT id, title, embedding <=> \'[0.90, 0.15, 0.05]\' AS distance FROM documents ORDER BY distance LIMIT 3;')">Vector Search (&lt;=&gt;)</button>
               <button class="template-btn" onclick="setQuery('SELECT a.username, p.name, o.quantity FROM orders o JOIN accounts a ON o.account_id = a.id JOIN products p ON o.product_id = p.id;')">3-Table Join</button>
               <button class="template-btn" onclick="setQuery('SELECT count(*), sum(balance), avg(balance) FROM accounts WHERE balance > 2000;')">Aggregates + Filter</button>
               <button class="template-btn" onclick="setQuery('INSERT INTO accounts VALUES (6, \'frank\', 6400.0);')">Insert Row</button>
