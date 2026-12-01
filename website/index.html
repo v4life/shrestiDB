@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>ShrestiDB ⚡ | Learned & Vector Database Kernel in Rust</title>
-  <meta name="description" content="ShrestiDB is an ACID-compliant, hybrid relational and vector database kernel written in Rust that replaces B-Trees with learned machine learning indexes (PGM/RMI) and SIMD HNSW vector search.">
+  <title>ShrestiDB | Embedded Learned &amp; Vector Database Kernel</title>
+  <meta name="description" content="ShrestiDB is an ACID-compliant, embedded relational and vector database kernel written in Rust, combining learned indexes (PGM/RMI) with SIMD-accelerated HNSW vector search.">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <style>
     :root {
@@ -133,7 +133,7 @@
         <a href="#features" class="nav-link">Features</a>
         <a href="https://github.com/v4life/shrestiDB/blob/main/ARCHITECTURE.md" class="nav-link" target="_blank" rel="noopener">Architecture</a>
         <a href="https://github.com/v4life/shrestiDB" class="nav-link" target="_blank" rel="noopener">GitHub</a>
-        <a href="https://studio.shrestidb.com" class="btn-nav" target="_blank" rel="noopener">Launch Studio ⚡</a>
+        <a href="https://studio.shrestidb.com" class="btn-nav" target="_blank" rel="noopener">Open Studio</a>
       </div>
     </nav>
   </header>
@@ -142,18 +142,18 @@
 
     <!-- Hero Section -->
     <section class="hero">
-      <div class="hero-badge">⚡ 377 Tests Passing • Pure Rust Kernel</div>
-      <h1>Learned Machine Learning Indexes<br><span class="gradient-text">Meet Vector & Relational SQL</span></h1>
+      <div class="hero-badge">Embedded Rust Database Kernel</div>
+      <h1>Learned Indexes Meet<br><span class="gradient-text">Vector &amp; Relational SQL</span></h1>
       <p>
-        ShrestiDB is an embedded database kernel that replaces bulky B-Trees with learned regression models and SIMD vector search — delivering 8x–10x faster lookups and a 4x smaller memory footprint in a single binary.
+        ShrestiDB is an ACID-compliant embedded database engine that pairs Piecewise Geometric Model (PGM) indexes with SIMD-accelerated HNSW vector search—delivering sub-microsecond point lookups and up to 75% lower index memory overhead in a single binary.
       </p>
       <div class="hero-actions">
         <a href="https://studio.shrestidb.com" class="btn-primary" target="_blank" rel="noopener">
-          ⚡ Launch Live Studio
+          Open Live Studio
         </a>
         <a href="https://github.com/v4life/shrestiDB" class="btn-secondary" target="_blank" rel="noopener">
           <svg width="20" height="20" fill="currentColor" viewBox="0 0 24 24"><path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0024 12c0-6.63-5.37-12-12-12z"/></svg>
-          View on GitHub
+          GitHub Repository
         </a>
       </div>
     </section>
@@ -161,21 +161,18 @@
     <!-- Key Capabilities Grid -->
     <section id="features" class="grid-3">
       <div class="card">
-        <span class="card-icon">🧠</span>
-        <h3>Learned PGM & RMI Indexing</h3>
-        <p>Treats key indexing as an ML regression problem. Predicts exact tuple offsets with bounded linear segments, scaling flatly at O(log ε) while saving 75% RAM over B-Trees.</p>
+        <h3>Learned PGM &amp; RMI Indexing</h3>
+        <p>Models key-to-offset distributions using bounded linear segments. Achieves O(log &epsilon;) lookup latency while reducing index memory consumption by ~4x compared to traditional B+Trees.</p>
       </div>
 
       <div class="card">
-        <span class="card-icon">📐</span>
-        <h3>Native SIMD Vector Engine</h3>
-        <p>High-dimensional embeddings with Hierarchical Navigable Small World (HNSW) proximity graphs. Accelerated by AVX2/NEON SIMD cosine, L2, and dot product distances.</p>
+        <h3>SIMD Vector Search (HNSW)</h3>
+        <p>Stores high-dimensional embeddings alongside relational columns using Hierarchical Navigable Small World graphs, accelerated with AVX2 and NEON intrinsics for cosine, L2, and dot-product similarity.</p>
       </div>
 
       <div class="card">
-        <span class="card-icon">⚡</span>
-        <h3>ACID MVCC & Learned Auto-GC</h3>
-        <p>Snapshot-isolated transactions with row-level 2PL and write-ahead logging (WAL). Online regression models predict version bloat to sweep dead tuples without manual VACUUM.</p>
+        <h3>ACID MVCC &amp; Adaptive GC</h3>
+        <p>Snapshot-isolated transactions with row-level two-phase locking and write-ahead logging (WAL). Online regression models monitor version bloat to schedule background garbage collection automatically.</p>
       </div>
     </section>
 
@@ -218,8 +215,8 @@
               <td class="highlight-cell">0.44 µs</td>
               <td class="highlight-cell">0.37 µs</td>
               <td>3.61 µs</td>
-              <td><span class="speedup-badge">8.2x – 9.8x FASTER</span></td>
-              <td class="highlight-cell">75% Less RAM (~4.2x)</td>
+              <td><span class="speedup-badge">8.2x – 9.8x faster</span></td>
+              <td class="highlight-cell">75% less RAM (~4.2x)</td>
             </tr>
           </tbody>
         </table>
@@ -270,11 +267,11 @@
   <!-- Footer -->
   <footer>
     <div class="container">
-      <p>ShrestiDB ⚡ • Built with Rust and Machine Learning • Open Source Under Proprietary / Community License</p>
+      <p>ShrestiDB &bull; Embedded Learned &amp; Vector Database Kernel in Rust</p>
       <p style="margin-top: 8px;">
-        <a href="https://github.com/v4life/shrestiDB">GitHub</a> • 
-        <a href="https://github.com/v4life/shrestiDB/blob/main/ARCHITECTURE.md">Architecture Deep Dive</a> • 
-        <a href="https://studio.shrestidb.com">Live Web Studio</a>
+        <a href="https://github.com/v4life/shrestiDB">GitHub</a> &bull; 
+        <a href="https://github.com/v4life/shrestiDB/blob/main/ARCHITECTURE.md">Architecture</a> &bull; 
+        <a href="https://studio.shrestidb.com">Web Studio</a>
       </p>
     </div>
   </footer>
