@@ -827,7 +827,7 @@ fn get_studio_html(wal_path: &str, demo_mode: bool) -> String {
           <div class="editor-toolbar">
             <div class="query-templates">
               <button class="template-btn" onclick="setQuery('SELECT * FROM accounts;')">All Accounts</button>
-              <button class="template-btn" onclick="setQuery('SELECT id, title, embedding <=> \'[0.90, 0.15, 0.05]\' AS distance FROM documents ORDER BY distance LIMIT 3;')">Vector Search (&lt;=&gt;)</button>
+              <button class="template-btn" onclick="setQuery('SELECT id, title, embedding <=> \'[0.90, 0.15, 0.05]\' AS distance FROM documents ORDER BY embedding <=> \'[0.90, 0.15, 0.05]\' LIMIT 3;')">Vector Search (&lt;=&gt;)</button>
               <button class="template-btn" onclick="setQuery('SELECT a.username, p.name, o.quantity FROM orders o JOIN accounts a ON o.account_id = a.id JOIN products p ON o.product_id = p.id;')">3-Table Join</button>
               <button class="template-btn" onclick="setQuery('SELECT count(*), sum(balance), avg(balance) FROM accounts WHERE balance > 2000;')">Aggregates + Filter</button>
               <button class="template-btn" onclick="setQuery('INSERT INTO accounts VALUES (6, \'frank\', 6400.0);')">Insert Row</button>
