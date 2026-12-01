@@ -9,17 +9,101 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::error;
+use uuid::Uuid;
 
+use crate::execution::catalog::Catalog;
 use crate::execution::QueryExecutor;
 use crate::sql::parser::{SQLParser, SQLStatement};
 use crate::VERSION;
+
+// ── Session Store ─────────────────────────────────────────────────────────────
+
+/// A single visitor's ephemeral, in-memory database session.
+struct Session {
+    executor: Arc<QueryExecutor>,
+    last_seen: Instant,
+}
+
+/// Thread-safe map of session-id → ephemeral QueryExecutor.
+/// Sessions are evicted after `ttl` of inactivity.
+struct SessionStore {
+    sessions: Mutex<HashMap<String, Session>>,
+    ttl: Duration,
+}
+
+impl SessionStore {
+    fn new(ttl: Duration) -> Self {
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+            ttl,
+        }
+    }
+
+    /// Return the executor for an existing session, or create a fresh one.
+    fn get_or_create(&self, session_id: &str) -> Arc<QueryExecutor> {
+        let mut map = self.sessions.lock();
+        if let Some(s) = map.get_mut(session_id) {
+            s.last_seen = Instant::now();
+            return Arc::clone(&s.executor);
+        }
+        // New session — create a fresh in-memory executor and seed it.
+        let executor = Arc::new(QueryExecutor::new(Catalog::new()));
+        seed_demo_database(&executor);
+        map.insert(
+            session_id.to_string(),
+            Session { executor: Arc::clone(&executor), last_seen: Instant::now() },
+        );
+        executor
+    }
+
+    /// Remove sessions that have been inactive longer than `ttl`.
+    fn evict_expired(&self) {
+        let now = Instant::now();
+        let ttl = self.ttl;
+        let mut map = self.sessions.lock();
+        map.retain(|_, s| now.duration_since(s.last_seen) < ttl);
+    }
+
+    fn count(&self) -> usize {
+        self.sessions.lock().len()
+    }
+}
+
+/// Seed a fresh executor with demo tables so every new visitor has data
+/// to explore immediately.
+fn seed_demo_database(executor: &Arc<QueryExecutor>) {
+    let stmts = [
+        "CREATE TABLE accounts (id INT PRIMARY KEY, username TEXT, balance FLOAT)",
+        "INSERT INTO accounts VALUES (1, 'alice', 5000.0)",
+        "INSERT INTO accounts VALUES (2, 'bob', 3200.5)",
+        "INSERT INTO accounts VALUES (3, 'carol', 8750.25)",
+        "INSERT INTO accounts VALUES (4, 'dave', 1200.0)",
+        "INSERT INTO accounts VALUES (5, 'eve', 9999.99)",
+        "CREATE TABLE products (id INT PRIMARY KEY, name TEXT, price FLOAT, stock INT)",
+        "INSERT INTO products VALUES (1, 'Widget Pro', 49.99, 150)",
+        "INSERT INTO products VALUES (2, 'Gadget Plus', 129.0, 42)",
+        "INSERT INTO products VALUES (3, 'Thingamajig', 9.99, 500)",
+        "INSERT INTO products VALUES (4, 'Doohickey', 74.5, 88)",
+        "CREATE TABLE orders (id INT PRIMARY KEY, account_id INT, product_id INT, quantity INT)",
+        "INSERT INTO orders VALUES (1, 1, 2, 3)",
+        "INSERT INTO orders VALUES (2, 3, 1, 10)",
+        "INSERT INTO orders VALUES (3, 2, 3, 5)",
+        "INSERT INTO orders VALUES (4, 1, 4, 1)",
+        "INSERT INTO orders VALUES (5, 5, 2, 2)",
+    ];
+    for sql in &stmts {
+        if let Err(e) = executor.execute_sql(sql) {
+            tracing::warn!("seed_demo_database: {sql} → {e}");
+        }
+    }
+}
 
 // ── HTTP API Types ────────────────────────────────────────────────────────────
 
@@ -125,7 +209,9 @@ impl RateLimiter {
 // ── Studio Server ─────────────────────────────────────────────────────────────
 
 pub struct StudioServer {
-    executor: Arc<QueryExecutor>,
+    /// Per-session ephemeral in-memory executors — each visitor is isolated.
+    sessions: Arc<SessionStore>,
+    /// Kept for display purposes only (shown in /api/status).
     wal_path: String,
     start_time: Instant,
     limiter: Arc<RateLimiter>,
@@ -135,7 +221,7 @@ pub struct StudioServer {
 const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><defs><linearGradient id="g" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#38bdf8"/><stop offset="100%" stop-color="#0ea5e9"/></linearGradient></defs><rect width="32" height="32" rx="7" fill="#0f172a"/><ellipse cx="16" cy="8" rx="10" ry="3" fill="none" stroke="#334155" stroke-width="1.5"/><path d="M6 8v5c0 1.7 4.5 3 10 3s10-1.3 10-3V8" fill="none" stroke="#334155" stroke-width="1.5"/><path d="M6 13v5c0 1.7 4.5 3 10 3s10-1.3 10-3v-5" fill="none" stroke="#334155" stroke-width="1.5"/><path d="M17.5 4L9.5 16.5h5.5l-2 11.5 9.5-13.5h-5.5l3-10.5z" fill="url(#g)"/></svg>"##;
 
 impl StudioServer {
-    pub fn new(executor: Arc<QueryExecutor>, wal_path: String) -> Self {
+    pub fn new(_executor: Arc<QueryExecutor>, wal_path: String) -> Self {
         // Rate limit: default to 60 requests/minute per IP (set SHRESTIDB_RATE_LIMIT=0 to disable)
         let rate_limit = std::env::var("SHRESTIDB_RATE_LIMIT")
             .ok()
@@ -147,7 +233,7 @@ impl StudioServer {
             .unwrap_or(false);
 
         StudioServer {
-            executor,
+            sessions: Arc::new(SessionStore::new(Duration::from_secs(1800))), // 30-min TTL
             wal_path,
             start_time: Instant::now(),
             limiter: Arc::new(RateLimiter::new(rate_limit, 60)),
@@ -174,6 +260,16 @@ impl StudioServer {
             println!("🚀 ShrestiDB Web Studio is running at: http://{host}:{port}/");
         }
         println!("Press Ctrl+C to stop the web server.\n");
+
+        // Periodically evict idle sessions every 5 minutes.
+        let sessions_bg = Arc::clone(&self.sessions);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(300));
+            loop {
+                interval.tick().await;
+                sessions_bg.evict_expired();
+            }
+        });
 
         loop {
             let (stream, remote_addr) = match listener.accept().await {
@@ -215,6 +311,19 @@ impl StudioServer {
         let method = parts[0];
         let path = parts[1];
 
+        // Extract or issue a per-visitor session cookie
+        let (session_id, is_new_session) = extract_session_cookie(&request_str)
+            .map(|id| (id, false))
+            .unwrap_or_else(|| (Uuid::new_v4().to_string(), true));
+        let set_cookie = if is_new_session {
+            Some(format!(
+                "shresti_session={session_id}; Path=/; SameSite=Lax; Max-Age=3600"
+            ))
+        } else {
+            None
+        };
+        let executor = self.sessions.get_or_create(&session_id);
+
         // Apply IP Rate Limiting to write and compute APIs (/api/query, /api/chat, /api/benchmark)
         if path.starts_with("/api/query") || path.starts_with("/api/chat") || path.starts_with("/api/benchmark") {
             if !self.limiter.check(client_ip) {
@@ -245,7 +354,7 @@ impl StudioServer {
         match (method, path) {
             ("GET", "/") | ("GET", "/index.html") | ("HEAD", "/") | ("HEAD", "/index.html") => {
                 let html = get_studio_html(&self.wal_path, self.demo_mode);
-                send_response(&mut stream, "200 OK", "text/html; charset=utf-8", html.as_bytes()).await?;
+                send_response_with_cookie(&mut stream, "200 OK", "text/html; charset=utf-8", html.as_bytes(), set_cookie.as_deref()).await?;
             }
             ("GET", "/health") | ("GET", "/healthz") | ("HEAD", "/health") | ("HEAD", "/healthz") => {
                 send_response(&mut stream, "200 OK", "text/plain", b"OK").await?;
@@ -258,7 +367,7 @@ impl StudioServer {
             }
             ("GET", "/api/status") => {
                 let status = {
-                    let catalog = self.executor.catalog.read();
+                    let catalog = executor.catalog.read();
                     StatusResponse {
                         version: VERSION.to_string(),
                         wal_path: self.wal_path.clone(),
@@ -267,7 +376,7 @@ impl StudioServer {
                     }
                 };
                 let json = serde_json::to_string(&status)?;
-                send_response(&mut stream, "200 OK", "application/json", json.as_bytes()).await?;
+                send_response_with_cookie(&mut stream, "200 OK", "application/json", json.as_bytes(), set_cookie.as_deref()).await?;
             }
             ("GET", "/api/ai/info") => {
                 let config = crate::ai::LLMConfig::default();
@@ -283,10 +392,10 @@ impl StudioServer {
             }
             ("GET", "/api/tables") => {
                 let tables: Vec<TableInfo> = {
-                    let catalog = self.executor.catalog.read();
+                    let catalog = executor.catalog.read();
                     let mut list = Vec::new();
                     for schema in catalog.tables.values() {
-                        let approx_rows = self.executor.oltp.store.table(schema.table_id as u64).row_count();
+                        let approx_rows = executor.oltp.store.table(schema.table_id as u64).row_count();
                         let cols = schema
                             .columns
                             .iter()
@@ -308,12 +417,12 @@ impl StudioServer {
                     list
                 };
                 let json = serde_json::to_string(&tables)?;
-                send_response(&mut stream, "200 OK", "application/json", json.as_bytes()).await?;
+                send_response_with_cookie(&mut stream, "200 OK", "application/json", json.as_bytes(), set_cookie.as_deref()).await?;
             }
             ("POST", "/api/query") => {
-                let res = self.handle_query(body);
+                let res = self.handle_query(&executor, body);
                 let json = serde_json::to_string(&res)?;
-                send_response(&mut stream, "200 OK", "application/json", json.as_bytes()).await?;
+                send_response_with_cookie(&mut stream, "200 OK", "application/json", json.as_bytes(), set_cookie.as_deref()).await?;
             }
             ("POST", "/api/chat") => {
                 let req: crate::ai::ChatRequest = match serde_json::from_str(body) {
@@ -327,14 +436,14 @@ impl StudioServer {
                             provider: "None".to_string(),
                         };
                         let json = serde_json::to_string(&err_resp)?;
-                        send_response(&mut stream, "200 OK", "application/json", json.as_bytes()).await?;
+                        send_response_with_cookie(&mut stream, "200 OK", "application/json", json.as_bytes(), set_cookie.as_deref()).await?;
                         return Ok(());
                     }
                 };
-                let agent = crate::ai::AIAgent::new(Arc::clone(&self.executor));
+                let agent = crate::ai::AIAgent::new(Arc::clone(&executor));
                 let resp = agent.process_message(&req).await;
                 let json = serde_json::to_string(&resp)?;
-                send_response(&mut stream, "200 OK", "application/json", json.as_bytes()).await?;
+                send_response_with_cookie(&mut stream, "200 OK", "application/json", json.as_bytes(), set_cookie.as_deref()).await?;
             }
             ("POST", "/api/benchmark") => {
                 let req: BenchmarkRequest = serde_json::from_str(body).unwrap_or(BenchmarkRequest { size: 50000 });
@@ -350,7 +459,7 @@ impl StudioServer {
         Ok(())
     }
 
-    fn handle_query(&self, body: &str) -> QueryResponse {
+    fn handle_query(&self, executor: &Arc<QueryExecutor>, body: &str) -> QueryResponse {
         let req: QueryRequest = match serde_json::from_str(body) {
             Ok(r) => r,
             Err(e) => {
@@ -400,7 +509,7 @@ impl StudioServer {
         if let Some(ref stmt) = parsed_stmt {
             match stmt {
                 SQLStatement::Select(select) => {
-                    expected_columns = self.executor.resolve_select_columns(select);
+                    expected_columns = executor.resolve_select_columns(select);
                 }
                 SQLStatement::Insert(_) | SQLStatement::Update(_) | SQLStatement::Delete(_) => {
                     is_dml = true;
@@ -410,7 +519,7 @@ impl StudioServer {
         }
 
         let start = Instant::now();
-        match self.executor.execute_sql(trimmed) {
+        match executor.execute_sql(trimmed) {
             Ok(raw_rows) => {
                 let duration_us = start.elapsed().as_micros();
                 if is_dml {
@@ -458,17 +567,52 @@ impl StudioServer {
     }
 }
 
+/// Extract `shresti_session=<id>` from the HTTP `Cookie` header, if present.
+fn extract_session_cookie(request: &str) -> Option<String> {
+    for line in request.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("cookie:") {
+            let cookie_val = line[7..].trim();
+            for part in cookie_val.split(';') {
+                let kv = part.trim();
+                if let Some(id) = kv.strip_prefix("shresti_session=") {
+                    let id = id.trim();
+                    if !id.is_empty() {
+                        return Some(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 async fn send_response(
     stream: &mut TcpStream,
     status: &str,
     content_type: &str,
     body: &[u8],
 ) -> anyhow::Result<()> {
+    send_response_with_cookie(stream, status, content_type, body, None).await
+}
+
+async fn send_response_with_cookie(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    set_cookie: Option<&str>,
+) -> anyhow::Result<()> {
+    let cookie_header = match set_cookie {
+        Some(c) => format!("Set-Cookie: {c}\r\n"),
+        None => String::new(),
+    };
     let header = format!(
         "HTTP/1.1 {status}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
          Connection: close\r\n\
+         {cookie_header}\
          Access-Control-Allow-Origin: *\r\n\
          Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
          Access-Control-Allow-Headers: Content-Type\r\n\
