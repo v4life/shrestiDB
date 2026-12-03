@@ -817,24 +817,56 @@ impl QueryExecutor {
 
                     // Resolve projection expressions: parse optional aliases (e.g., `col AS alias`)
                     // and resolve source column against the current schema (supports `col` and `table.col`).
-                    let mut indices = Vec::with_capacity(columns.len());
+                    enum Projection {
+                        Column(usize),
+                        VectorDistance {
+                            idx: usize,
+                            target: Vec<f64>,
+                            metric: crate::index::hnsw::DistanceMetric,
+                        },
+                    }
+                    let mut projections = Vec::with_capacity(columns.len());
                     let mut projected_schema = TableSchema::new(schema.table_id, schema.name.clone());
 
                     for col in columns {
                         let (source, alias) = Self::parse_column_alias(col);
-                        let idx = Self::resolve_column_in_schema(&schema, source)?;
-                        indices.push(idx);
-
-                        let mut out_col = schema.columns[idx].clone();
+                        let (projection, mut out_col) = if let Some((op, metric)) =
+                            ["<=>", "<->", "<#>"].iter().find_map(|op| {
+                                source.split_once(op).map(|(_, _)| (*op, match *op {
+                                    "<=>" => crate::index::hnsw::DistanceMetric::Cosine,
+                                    "<->" => crate::index::hnsw::DistanceMetric::L2,
+                                    _ => crate::index::hnsw::DistanceMetric::InnerProduct,
+                                }))
+                            }) {
+                            let (column, literal) = source.split_once(op).unwrap();
+                            let idx = Self::resolve_column_in_schema(&schema, column.trim())?;
+                            let target = match row_codec::parse_vector_literal(literal.trim()) {
+                                Some(Value::Vector(target)) => target,
+                                _ => return Err(DatabaseError::ExecutionError(format!("Invalid vector literal in '{source}'"))),
+                            };
+                            let mut out_col = schema.columns[idx].clone();
+                            out_col.data_type = crate::execution::catalog::DataType::Float;
+                            (Projection::VectorDistance { idx, target, metric }, out_col)
+                        } else {
+                            let idx = Self::resolve_column_in_schema(&schema, source)?;
+                            (Projection::Column(idx), schema.columns[idx].clone())
+                        };
                         if let Some(alias_name) = alias {
                             out_col.name = alias_name.to_string();
                         }
                         projected_schema.add_column(out_col);
+                        projections.push(projection);
                     }
 
                     let projected_tuples = tuples
                         .into_iter()
-                        .map(|t| Tuple { values: indices.iter().map(|&i| t.values[i].clone()).collect() })
+                        .map(|t| Tuple { values: projections.iter().map(|projection| match projection {
+                            Projection::Column(idx) => t.values[*idx].clone(),
+                            Projection::VectorDistance { idx, target, metric } => match &t.values[*idx] {
+                                Value::Vector(v) => Value::Float(metric.compute(v, target)),
+                                _ => Value::Null,
+                            },
+                        }).collect() })
                         .collect();
                     current = Some((projected_schema, projected_tuples));
                 }

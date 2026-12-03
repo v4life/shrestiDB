@@ -378,7 +378,22 @@ impl QueryPlanner {
         // age) must still be available to sort by, and Project would
         // already have dropped it.
         if let Some(order_by) = &select.order_by {
-            let keys = row_codec::parse_order_by(order_by);
+            let mut keys = row_codec::parse_order_by(order_by);
+            // ORDER BY is executed before Project, so a SELECT-list alias is
+            // not present in the input schema yet. Resolve aliases back to
+            // their source expressions (e.g. `... AS distance`), allowing
+            // vector-distance aliases to use the same sort implementation.
+            for (key, _) in &mut keys {
+                if let Some(source) = select.columns.iter().find_map(|column| {
+                    let trimmed = column.trim();
+                    let lower = trimmed.to_ascii_lowercase();
+                    let idx = lower.rfind(" as ")?;
+                    let alias = trimmed[idx + 4..].trim().trim_matches(['"', '`', '\'']);
+                    (alias == key.as_str()).then(|| trimmed[..idx].trim().to_string())
+                }) {
+                    *key = source;
+                }
+            }
             if !keys.is_empty() {
                 nodes.push(LogicalPlanNode::Sort { keys, rows });
             }
