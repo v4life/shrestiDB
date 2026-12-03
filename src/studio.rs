@@ -71,9 +71,6 @@ impl SessionStore {
         map.retain(|_, s| now.duration_since(s.last_seen) < ttl);
     }
 
-    fn count(&self) -> usize {
-        self.sessions.lock().len()
-    }
 }
 
 /// Seed a fresh executor with demo tables so every new visitor has data
