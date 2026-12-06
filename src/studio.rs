@@ -463,12 +463,27 @@ impl StudioServer {
                 let json = serde_json::to_string(&res)?;
                 send_response_with_cookie(&mut stream, "200 OK", "application/json", json.as_bytes(), set_cookie.as_deref()).await?;
             }
-            ("POST", "/api/query/explain") => {
+            ("POST", "/api/query/explain" | "/api/query/explain-analyze") => {
                 let result = serde_json::from_str::<QueryRequest>(body)
                     .map_err(|e| format!("Invalid query request: {e}"))
-                    .and_then(|req| executor.explain(&req.sql).map_err(|e| e.to_string()));
+                    .and_then(|req| {
+                        if path == "/api/query/explain" {
+                            let plan = executor.explain(&req.sql).map_err(|e| e.to_string())?;
+                            return Ok(serde_json::json!({ "plan": plan }));
+                        }
+                        let plan = executor.plan_analyzed_select(&req.sql).map_err(|e| e.to_string())?;
+                        let mut access_paths = Vec::new();
+                        let start = Instant::now();
+                        let rows = executor.execute_with_access_paths(&plan, |table, path, rows| {
+                            access_paths.push(serde_json::json!({ "table": table, "path": path, "rows": rows }));
+                        }).map_err(|e| e.to_string())?;
+                        Ok(serde_json::json!({
+                            "plan": plan,
+                            "actual": { "rows": rows.len(), "duration_us": start.elapsed().as_micros(), "access_paths": access_paths }
+                        }))
+                    });
                 let (status, payload) = match result {
-                    Ok(plan) => ("200 OK", serde_json::json!({ "plan": plan })),
+                    Ok(payload) => ("200 OK", payload),
                     Err(error) => ("400 Bad Request", serde_json::json!({ "error": error })),
                 };
                 let json = serde_json::to_string(&payload)?;
@@ -930,11 +945,14 @@ fn get_studio_html(wal_path: &str, demo_mode: bool) -> String {
               <button class="template-btn" onclick="setQuery('SELECT id, title, embedding <=> \'[0.90, 0.15, 0.05]\' AS distance FROM documents ORDER BY distance LIMIT 3;')">Vector Search (&lt;=&gt;)</button>
               <button class="template-btn" onclick="setQuery('SELECT a.username, p.name, o.quantity FROM orders o JOIN accounts a ON o.account_id = a.id JOIN products p ON o.product_id = p.id;')">3-Table Join</button>
               <button class="template-btn" onclick="setQuery('SELECT count(*), sum(balance), avg(balance) FROM accounts WHERE balance > 2000;')">Aggregates + Filter</button>
+              <button class="template-btn" onclick="setQuery('SELECT * FROM accounts WHERE id = 3;')">Indexed Lookup</button>
+              <button class="template-btn" onclick="setQuery('SELECT * FROM accounts WHERE balance > 2000;')">Table Scan</button>
               <button class="template-btn" onclick="setQuery('INSERT INTO accounts VALUES (6, \'frank\', 6400.0);')">Insert Row</button>
               <button class="template-btn" onclick="setQuery('ANALYZE accounts;')">ANALYZE Stats</button>
             </div>
             <div class="query-actions">
               <button class="btn" id="explainButton" onclick="explainQuery()">Explain</button>
+              <button class="btn" id="analyzeButton" onclick="explainQuery(true)" title="Run this SELECT and measure execution">Explain Analyze</button>
               <button class="btn" onclick="runQuery()" title="Run SQL (⌘/Ctrl+Enter)">▶ Run SQL</button>
             </div>
           </div>
@@ -1165,9 +1183,10 @@ fn get_studio_html(wal_path: &str, demo_mode: bool) -> String {
       document.getElementById('queryExampleGuide').hidden = true;
     }});
 
-    async function explainQuery() {{
+    async function explainQuery(analyze = false) {{
       const sql = document.getElementById('sqlInput').value.trim();
       const button = document.getElementById('explainButton');
+      const analyzeButton = document.getElementById('analyzeButton');
       const output = document.getElementById('queryPlanOutput');
       const tree = document.getElementById('queryPlanTree');
       const expandButton = document.getElementById('expandQueryPlan');
@@ -1180,9 +1199,10 @@ fn get_studio_html(wal_path: &str, demo_mode: bool) -> String {
       }}
 
       button.disabled = true;
-      output.textContent = 'Planning query…';
+      analyzeButton.disabled = true;
+      output.textContent = analyze ? 'Running SELECT…' : 'Planning query…';
       try {{
-        const res = await fetch('/api/query/explain', {{
+        const res = await fetch(analyze ? '/api/query/explain-analyze' : '/api/query/explain', {{
           method: 'POST',
           headers: {{ 'Content-Type': 'application/json' }},
           body: JSON.stringify({{ sql }})
@@ -1194,10 +1214,21 @@ fn get_studio_html(wal_path: &str, demo_mode: bool) -> String {
         renderPlanTree(tree, plan.nodes);
         expandButton.disabled = false;
         output.textContent = `Query not executed · Estimated output rows: ${{plan.estimated_rows}} · Estimated cost: ${{plan.estimated_cost ?? 'unavailable'}}`;
+        if (data.actual) {{
+          const actual = data.actual;
+          output.textContent = `Estimated rows: ${{plan.estimated_rows}} · Actual rows: ${{actual.rows}} · Execution: ${{(actual.duration_us / 1000).toFixed(3)}} ms`;
+          const paths = document.createElement('section');
+          paths.setAttribute('aria-label', 'Actual access paths');
+          for (const access of actual.access_paths) {{
+            paths.append(planCard(access.path, [access.table, `Rows returned by access path: ${{access.rows}}`]));
+          }}
+          tree.prepend(paths);
+        }}
       }} catch (error) {{
         output.textContent = 'Explain failed: ' + error.message;
       }} finally {{
         button.disabled = false;
+        analyzeButton.disabled = false;
       }}
     }}
 

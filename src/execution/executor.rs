@@ -414,6 +414,21 @@ impl QueryExecutor {
         }
     }
 
+    pub(crate) fn plan_analyzed_select(&self, sql: &str) -> Result<PhysicalPlan> {
+        let statement = SQLParser::parse_single(sql)?;
+        if !matches!(&statement, SQLStatement::Select(_)) {
+            return Err(DatabaseError::ExecutionError("Explain Analyze only supports SELECT".to_string()));
+        }
+        Binder::new(&self.catalog.read()).bind(&statement)?;
+        if Self::scan_statement_placeholders(&statement)? > 0 {
+            return Err(DatabaseError::ExecutionError("Explain Analyze requires literal values in place of parameters".to_string()));
+        }
+        match statement {
+            SQLStatement::Select(select) => self.planner.plan_select(&select, &self.stats.read()),
+            _ => unreachable!("only SELECT reaches planning"),
+        }
+    }
+
     /// Walk every placeholder-eligible field of `stmt` (`WHERE` clauses,
     /// `JOIN` conditions, `UPDATE` assignment right-hand sides, `INSERT`
     /// values — never column/table names, which aren't parameterizable in
@@ -494,6 +509,14 @@ impl QueryExecutor {
     /// Anything else still scans the whole table; that's always correct,
     /// just not accelerated.
     pub fn execute(&self, plan: &PhysicalPlan) -> Result<Vec<Vec<String>>> {
+        self.execute_with_access_paths(plan, |_, _, _| {})
+    }
+
+    pub(crate) fn execute_with_access_paths(
+        &self,
+        plan: &PhysicalPlan,
+        mut record: impl FnMut(&str, &'static str, usize),
+    ) -> Result<Vec<Vec<String>>> {
         let mut current: Option<(TableSchema, Vec<Tuple>)> = None;
         // The qualifier a subsequent Join should prefix `current`'s columns
         // with. `Some` right after a Scan (its alias, or the real table name
@@ -516,14 +539,17 @@ impl QueryExecutor {
                             Some((left, op, right)) => self.try_indexed_scan_split(table_name, left, op, right)?,
                             None => self.try_indexed_scan(table_name, predicate)?,
                         };
-                        if let Some(indexed) = indexed {
+                        if let Some((schema, tuples, path)) = indexed {
+                            record(table_name, path, tuples.len());
                             nodes.next(); // the Filter is already applied by the index lookup
-                            current = Some(indexed);
+                            current = Some((schema, tuples));
                             current_qualifier = Some(alias.clone().unwrap_or_else(|| table_name.clone()));
                             continue;
                         }
                     }
-                    current = Some(self.scan_table_tuples(table_name)?);
+                    let scanned = self.scan_table_tuples(table_name)?;
+                    record(table_name, "Table scan", scanned.1.len());
+                    current = Some(scanned);
                     current_qualifier = Some(alias.clone().unwrap_or_else(|| table_name.clone()));
                 }
                 LogicalPlanNode::Filter { predicate, .. } => {
@@ -564,6 +590,7 @@ impl QueryExecutor {
                         .take()
                         .ok_or_else(|| DatabaseError::ExecutionError("JOIN with no input".to_string()))?;
                     let (right_schema, right_tuples) = self.scan_table_tuples(right_table)?;
+                    record(right_table, "Table scan", right_tuples.len());
                     let right_cols = right_schema.columns.len();
                     let left_prefix = current_qualifier.take();
                     let right_prefix = right_alias.clone().unwrap_or_else(|| right_table.clone());
@@ -1040,7 +1067,7 @@ impl QueryExecutor {
     /// Thin wrapper around `try_indexed_scan_split` for a caller that only
     /// has the flattened predicate string, not an already-split one (see
     /// that function's docs for why a caller would ever have one).
-    fn try_indexed_scan(&self, table_name: &str, predicate: &str) -> Result<Option<(TableSchema, Vec<Tuple>)>> {
+    fn try_indexed_scan(&self, table_name: &str, predicate: &str) -> Result<Option<(TableSchema, Vec<Tuple>, &'static str)>> {
         let Some((left, op, right)) = row_codec::split_comparison(predicate) else {
             return Ok(None);
         };
@@ -1059,17 +1086,17 @@ impl QueryExecutor {
         left: &str,
         op: &str,
         right: &str,
-    ) -> Result<Option<(TableSchema, Vec<Tuple>)>> {
+    ) -> Result<Option<(TableSchema, Vec<Tuple>, &'static str)>> {
         let schema = self.catalog.read().get_table(table_name).cloned().ok_or_else(|| {
             DatabaseError::ExecutionError(format!("Unknown table '{table_name}'"))
         })?;
 
         if let Some(tuples) = self.try_pk_index_scan(&schema, left, op, right)? {
-            return Ok(Some((schema, tuples)));
+            return Ok(Some((schema, tuples, "Learned PGM primary-key index")));
         }
         let full_predicate = format!("{left} {op} {right}");
         let tuples = self.try_secondary_index_scan(&schema, left, op, right, &full_predicate)?;
-        Ok(tuples.map(|tuples| (schema, tuples)))
+        Ok(tuples.map(|tuples| (schema, tuples, "Secondary index")))
     }
 
     /// Primary-key path: uses `MVCCTable::index_range` (the learned PGM
