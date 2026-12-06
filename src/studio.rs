@@ -344,7 +344,7 @@ impl StudioServer {
         let executor = self.sessions.get_or_create(&session_id);
 
         // Apply IP Rate Limiting to write and compute APIs (/api/query, /api/chat, /api/benchmark)
-        if path.starts_with("/api/query") || path.starts_with("/api/chat") || path.starts_with("/api/benchmark") {
+        if path.starts_with("/api/query") || path.starts_with("/api/chat") || path.starts_with("/api/benchmark") || path == "/api/pgm-demo" {
             if !self.limiter.check(client_ip) {
                 let err_msg = serde_json::json!({
                     "success": false,
@@ -500,6 +500,42 @@ impl StudioServer {
                 let res = run_quick_benchmark(req.size.clamp(1000, 200000));
                 let json = serde_json::to_string(&res)?;
                 send_response(&mut stream, "200 OK", "application/json", json.as_bytes()).await?;
+            }
+            ("POST", "/api/pgm-demo") => {
+                #[derive(Deserialize)]
+                struct Lookup {
+                    clustered: bool,
+                    key: u16,
+                }
+                let (status, payload) = match serde_json::from_str::<Lookup>(body) {
+                    Ok(input) if input.key <= 1000 => {
+                        use crate::index::pgm::PGMIndex;
+                        let keys = (0..150).map(|i| {
+                            if !input.clustered { i * 6 }
+                            else if i < 50 { i * 2 }
+                            else if i < 100 { 260 + (i - 50) * 8 }
+                            else { 800 + (i - 100) * 2 }
+                        }).map(f64::from).collect();
+                        let index = PGMIndex::build(keys, 4);
+                        let key = f64::from(input.key);
+                        let predicted = index.find_segment(key).map(|segment| segment.predict_position(key));
+                        let window = predicted.map(|pos| [
+                            pos.saturating_sub(index.error_bound),
+                            (pos + index.error_bound).min(index.keys.len() - 1),
+                        ]);
+                        let lines: Vec<_> = index.segments.iter().map(|s| [
+                            [s.start_key, s.model.predict(s.start_key)],
+                            [s.end_key, s.model.predict(s.end_key)],
+                        ]).collect();
+                        ("200 OK", serde_json::json!({
+                            "keys": index.keys, "lines": lines, "predicted": predicted,
+                            "window": window, "found": index.search(key),
+                        }))
+                    }
+                    _ => ("400 Bad Request", serde_json::json!({"error": "Choose an integer key from 0 to 1000."})),
+                };
+                let json = serde_json::to_string(&payload)?;
+                send_response(&mut stream, status, "application/json", json.as_bytes()).await?;
             }
             _ => {
                 send_response(&mut stream, "404 Not Found", "text/plain", b"Not Found").await?;
@@ -782,6 +818,8 @@ fn get_studio_html(wal_path: &str, demo_mode: bool) -> String {
     
     .tab-content {{ flex: 1; display: none; flex-direction: column; overflow: hidden; padding: 20px; gap: 16px; }}
     .tab-content.active {{ display: flex; }}
+    #benchTab {{ min-height: 0; overflow-y: auto; }}
+    #benchTab > * {{ flex-shrink: 0; }}
 
     /* SQL Editor */
     .editor-card {{ background: var(--bg-panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }}
@@ -794,6 +832,10 @@ fn get_studio_html(wal_path: &str, demo_mode: bool) -> String {
     
     .btn {{ background: var(--accent); color: #000; font-weight: 600; padding: 8px 18px; border-radius: 6px; border: none; cursor: pointer; transition: background 0.15s; font-size: 0.9rem; display: inline-flex; align-items: center; gap: 6px; }}
     .btn:hover {{ background: var(--accent-hover); }}
+    .query-actions {{ display: flex; flex-wrap: nowrap; align-items: center; gap: 8px; }}
+    .query-actions .btn {{ white-space: nowrap; padding-inline: 12px; }}
+    .plan-expand {{ width: 32px; height: 32px; padding: 0; justify-content: center; font-size: 1.1rem; line-height: 1; }}
+    .plan-expand:disabled {{ opacity: 0.45; cursor: default; }}
 
     /* Results */
     .results-card {{ flex: 1; background: var(--bg-panel); border: 1px solid var(--border); border-radius: 8px; display: flex; flex-direction: column; overflow: hidden; }}
@@ -891,18 +933,19 @@ fn get_studio_html(wal_path: &str, demo_mode: bool) -> String {
               <button class="template-btn" onclick="setQuery('INSERT INTO accounts VALUES (6, \'frank\', 6400.0);')">Insert Row</button>
               <button class="template-btn" onclick="setQuery('ANALYZE accounts;')">ANALYZE Stats</button>
             </div>
-            <div>
+            <div class="query-actions">
               <button class="btn" id="explainButton" onclick="explainQuery()">Explain</button>
-              <button class="btn" onclick="runQuery()">▶ Run SQL (⌘+Enter)</button>
+              <button class="btn" onclick="runQuery()" title="Run SQL (⌘/Ctrl+Enter)">▶ Run SQL</button>
             </div>
           </div>
           <textarea class="sql-input" id="sqlInput" placeholder="Enter SQL statements (e.g. SELECT * FROM accounts;)">SELECT * FROM accounts;</textarea>
+          <p class="plan-summary" id="queryExampleGuide" role="status" hidden></p>
         </div>
 
         <section class="results-card" id="queryPlan" aria-label="Query Plan Inspector" hidden>
           <div class="results-header">
             <span>Query Plan Inspector</span>
-            <button type="button" class="btn" id="expandQueryPlan" aria-haspopup="dialog" onclick="expandPlan()" disabled>Expand</button>
+            <button type="button" class="btn plan-expand" id="expandQueryPlan" aria-label="Expand query plan" title="Expand query plan" aria-haspopup="dialog" onclick="expandPlan()" disabled><span aria-hidden="true">⤢</span></button>
           </div>
           <div class="table-container" id="queryPlanContent">
             <p id="queryPlanOutput" class="plan-summary" role="status"></p>
@@ -957,6 +1000,23 @@ fn get_studio_html(wal_path: &str, demo_mode: bool) -> String {
 
       <!-- Tab 3: Learned Index Benchmark -->
       <div class="tab-content" id="benchTab">
+        <section class="editor-card" style="padding:16px">
+          <h3>Learned Index Visualizer</h3>
+          <p>Compare fitted segments, then trace a lookup through the real PGM index.</p>
+          <form id="pgmDemo" class="editor-toolbar" style="gap:12px; flex-wrap:wrap">
+            <label>Key distribution
+              <select id="pgmDistribution">
+                <option value="clustered">Clustered</option>
+                <option value="uniform">Uniform</option>
+              </select>
+            </label>
+            <label>Key <input id="pgmKey" type="number" min="0" max="1000" value="420" required></label>
+            <button class="btn">Look up key</button>
+          </form>
+          <canvas id="pgmChart" width="900" height="380" style="display:block;width:100%;height:auto" aria-label="Chart of keys against sorted positions, showing fitted segments and lookup results" role="img"></canvas>
+          <p style="color:var(--text-muted)">Gray dots: keys · Blue lines: fitted segments · Amber: prediction and search window · Green: exact match</p>
+          <p id="pgmResult" role="status"></p>
+        </section>
         <div class="editor-card">
           <div class="editor-toolbar">
             <div>
@@ -1008,6 +1068,17 @@ fn get_studio_html(wal_path: &str, demo_mode: bool) -> String {
     }}
 
     function setQuery(sql) {{
+      const guide = document.getElementById('queryExampleGuide');
+      let hint = '';
+      if (sql.startsWith('SELECT a.username, p.name, o.quantity')) {{
+        hint = 'Explain: look for two Join nodes. Run SQL: each row pairs an order quantity with its customer and product.';
+      }} else if (sql.startsWith('SELECT count(*), sum(balance), avg(balance)')) {{
+        hint = 'Explain: look for Filter below Aggregate. Run SQL: one row gives the count, total, and average for balances above 2,000.';
+      }} else if (sql.startsWith('SELECT id, title, embedding <=>')) {{
+        hint = 'Explain: look for Sort and Limit. Run SQL: see up to three documents ranked by distance, closest first.';
+      }}
+      guide.textContent = hint;
+      guide.hidden = !hint;
       document.getElementById('sqlInput').value = sql;
       document.getElementById('sqlInput').focus();
     }}
@@ -1088,6 +1159,10 @@ fn get_studio_html(wal_path: &str, demo_mode: bool) -> String {
     document.getElementById('queryPlanDialog').addEventListener('close', () => {{
       document.getElementById('queryPlan').append(document.getElementById('queryPlanContent'));
       document.getElementById('expandQueryPlan').focus();
+    }});
+
+    document.getElementById('sqlInput').addEventListener('input', () => {{
+      document.getElementById('queryExampleGuide').hidden = true;
     }});
 
     async function explainQuery() {{
@@ -1413,6 +1488,71 @@ fn get_studio_html(wal_path: &str, demo_mode: bool) -> String {
     // Initial load
     loadTables();
     loadAiInfo();
+    const pgmForm = document.getElementById('pgmDemo');
+    const pgmChart = document.getElementById('pgmChart');
+    function drawPgm(data, key) {{
+      const ctx = pgmChart.getContext('2d');
+      const x = value => 75 + value / 1000 * 795;
+      const y = rank => 328 - rank / (data.keys.length - 1) * 290;
+      ctx.clearRect(0, 0, pgmChart.width, pgmChart.height);
+      ctx.font = '17px system-ui';
+      ctx.fillStyle = '#94a3b8';
+      ctx.fillText('Sorted position', 20, 24);
+      ctx.fillText('Key', 455, 372);
+      ctx.strokeStyle = '#64748b';
+      ctx.strokeRect(75, 38, 795, 290);
+      for (const tick of [0, 250, 500, 750, 1000]) ctx.fillText(tick, x(tick) - 10, 351);
+      for (const rank of [0, 50, 100, 149]) ctx.fillText(rank, 32, y(rank) + 5);
+      if (data.window) {{
+        const [low, high] = data.window;
+        ctx.fillStyle = 'rgba(251,191,36,0.18)';
+        ctx.fillRect(75, y(high), 795, Math.max(2, y(low) - y(high)));
+      }}
+      const dot = (keyValue, rank, radius, color) => {{
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(x(keyValue), y(rank), radius, 0, 2 * Math.PI);
+        ctx.fill();
+      }};
+      data.keys.forEach((value, rank) => dot(value, rank, 2, '#94a3b8'));
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 2;
+      for (const [[k1, r1], [k2, r2]] of data.lines) {{
+        ctx.beginPath();
+        ctx.moveTo(x(k1), y(r1));
+        ctx.lineTo(x(k2), y(r2));
+        ctx.stroke();
+      }}
+      if (data.predicted != null) dot(key, data.predicted, 7, '#fbbf24');
+      if (data.found != null) dot(key, data.found, 4, '#4ade80');
+    }}
+
+    pgmForm.addEventListener('submit', async event => {{
+      event.preventDefault();
+      const button = pgmForm.querySelector('button');
+      const result = document.getElementById('pgmResult');
+      button.disabled = true;
+      result.textContent = 'Looking up key…';
+      const key = document.getElementById('pgmKey').valueAsNumber;
+      try {{
+        const response = await fetch('/api/pgm-demo', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{ key, clustered: document.getElementById('pgmDistribution').value === 'clustered' }})
+        }});
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || 'Lookup failed.');
+        drawPgm(data, key);
+        const fit = `${{data.keys.length}} keys · ${{data.lines.length}} fitted segment(s)`;
+        result.textContent = data.window
+          ? `${{fit}} · Key ${{key}} · Predicted position ${{data.predicted}} · Window ${{data.window.join('–')}} · ${{data.found == null ? 'No exact match' : 'Found at position ' + data.found}}`
+          : `${{fit}} · Key ${{key}} falls outside the fitted segments; no search window or exact match.`;
+      }} catch (error) {{
+        result.textContent = error.message;
+      }} finally {{
+        button.disabled = false;
+      }}
+    }});
   </script>
 </body>
 </html>
