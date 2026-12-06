@@ -425,6 +425,17 @@ impl StudioServer {
                 let json = serde_json::to_string(&res)?;
                 send_response_with_cookie(&mut stream, "200 OK", "application/json", json.as_bytes(), set_cookie.as_deref()).await?;
             }
+            ("POST", "/api/query/explain") => {
+                let result = serde_json::from_str::<QueryRequest>(body)
+                    .map_err(|e| format!("Invalid query request: {e}"))
+                    .and_then(|req| executor.explain(&req.sql).map_err(|e| e.to_string()));
+                let (status, payload) = match result {
+                    Ok(plan) => ("200 OK", serde_json::json!({ "plan": plan })),
+                    Err(error) => ("400 Bad Request", serde_json::json!({ "error": error })),
+                };
+                let json = serde_json::to_string(&payload)?;
+                send_response_with_cookie(&mut stream, status, "application/json", json.as_bytes(), set_cookie.as_deref()).await?;
+            }
             ("POST", "/api/chat") => {
                 let req: crate::ai::ChatRequest = match serde_json::from_str(body) {
                     Ok(r) => r,
@@ -748,6 +759,14 @@ fn get_studio_html(wal_path: &str, demo_mode: bool) -> String {
 
     /* Results */
     .results-card {{ flex: 1; background: var(--bg-panel); border: 1px solid var(--border); border-radius: 8px; display: flex; flex-direction: column; overflow: hidden; }}
+    #queryPlan[hidden] {{ display: none; }}
+    .plan-summary {{ padding: 0 14px; color: var(--text-muted); }}
+    .plan-tree {{ padding: 0 14px 14px; }}
+    .plan-node {{ width: fit-content; max-width: 100%; padding: 8px 12px; border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 6px; overflow-wrap: anywhere; }}
+    .plan-node-detail {{ margin-top: 3px; font-size: 0.85rem; }}
+    .plan-inputs {{ list-style: none; margin: 0 0 0 10px; padding: 0 0 0 17px; border-left: 1px solid var(--border); }}
+    .plan-inputs > li {{ position: relative; padding-top: 10px; }}
+    .plan-inputs > li::before {{ content: ''; position: absolute; left: -17px; top: 25px; width: 17px; border-top: 1px solid var(--border); }}
     .results-header {{ padding: 10px 16px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; font-size: 0.85rem; color: var(--text-muted); }}
     .status-badge {{ font-weight: 600; padding: 2px 8px; border-radius: 4px; }}
     .status-success {{ background: rgba(52, 211, 153, 0.15); color: var(--success); }}
@@ -830,10 +849,21 @@ fn get_studio_html(wal_path: &str, demo_mode: bool) -> String {
               <button class="template-btn" onclick="setQuery('INSERT INTO accounts VALUES (6, \'frank\', 6400.0);')">Insert Row</button>
               <button class="template-btn" onclick="setQuery('ANALYZE accounts;')">ANALYZE Stats</button>
             </div>
-            <button class="btn" onclick="runQuery()">▶ Run SQL (⌘+Enter)</button>
+            <div>
+              <button class="btn" id="explainButton" onclick="explainQuery()">Explain</button>
+              <button class="btn" onclick="runQuery()">▶ Run SQL (⌘+Enter)</button>
+            </div>
           </div>
           <textarea class="sql-input" id="sqlInput" placeholder="Enter SQL statements (e.g. SELECT * FROM accounts;)">SELECT * FROM accounts;</textarea>
         </div>
+
+        <section class="results-card" id="queryPlan" aria-label="Query Plan Inspector" hidden>
+          <div class="results-header">Query Plan Inspector</div>
+          <div class="table-container">
+            <p id="queryPlanOutput" class="plan-summary" role="status"></p>
+            <div id="queryPlanTree" class="plan-tree"></div>
+          </div>
+        </section>
 
         <div class="results-card">
           <div class="results-header">
@@ -952,6 +982,82 @@ fn get_studio_html(wal_path: &str, demo_mode: bool) -> String {
         `).join('');
       }} catch (e) {{
         container.innerHTML = '<div class="empty-state" style="color:var(--danger)">Error loading tables</div>';
+      }}
+    }}
+
+    function planCard(name, details) {{
+      const card = document.createElement('div');
+      card.className = 'plan-node';
+      const title = document.createElement('strong');
+      title.textContent = name;
+      card.append(title);
+      for (const detail of details.filter(Boolean)) {{
+        const line = document.createElement('div');
+        line.className = 'plan-node-detail';
+        line.textContent = detail;
+        card.append(line);
+      }}
+      return card;
+    }}
+
+    function renderPlanTree(tree, nodes) {{
+      let upstream;
+      for (const node of nodes) {{
+        const [name, step] = Object.entries(node)[0];
+        const detail = step.table_name || step.condition || step.predicate
+          || step.keys?.map(([key, asc]) => key + (asc ? ' ASC' : ' DESC')).join(', ')
+          || step.columns?.join(', ')
+          || (step.limit != null ? `Limit ${{step.limit}}, offset ${{step.offset}}` : '');
+        const rows = step.rows != null ? `Estimated rows: ${{step.rows}}`
+          : step.left_rows != null ? `Estimated input rows: ${{step.left_rows}} × ${{step.right_rows}}` : '';
+        const branch = document.createElement('div');
+        branch.append(planCard(name, [detail, rows]));
+        const inputs = document.createElement('ul');
+        inputs.className = 'plan-inputs';
+        const right = name === 'Join'
+          ? planCard('Right input', [step.right_table, `Estimated rows: ${{step.right_rows}}`])
+          : null;
+        for (const input of [upstream, right].filter(Boolean)) {{
+          const item = document.createElement('li');
+          item.append(input);
+          inputs.append(item);
+        }}
+        if (inputs.childElementCount) branch.append(inputs);
+        upstream = branch;
+      }}
+      if (upstream) tree.replaceChildren(upstream);
+    }}
+
+    async function explainQuery() {{
+      const sql = document.getElementById('sqlInput').value.trim();
+      const button = document.getElementById('explainButton');
+      const output = document.getElementById('queryPlanOutput');
+      const tree = document.getElementById('queryPlanTree');
+      tree.replaceChildren();
+      document.getElementById('queryPlan').hidden = false;
+      if (!sql) {{
+        output.textContent = 'Enter a SELECT query to explain.';
+        return;
+      }}
+
+      button.disabled = true;
+      output.textContent = 'Planning query…';
+      try {{
+        const res = await fetch('/api/query/explain', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{ sql }})
+        }});
+        if (res.status === 429) throw new Error('Too many requests. Try again shortly.');
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Could not explain the query.');
+        const plan = data.plan;
+        renderPlanTree(tree, plan.nodes);
+        output.textContent = `Query not executed · Estimated output rows: ${{plan.estimated_rows}} · Estimated cost: ${{plan.estimated_cost ?? 'unavailable'}}`;
+      }} catch (error) {{
+        output.textContent = 'Explain failed: ' + error.message;
+      }} finally {{
+        button.disabled = false;
       }}
     }}
 

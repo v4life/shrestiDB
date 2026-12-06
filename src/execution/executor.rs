@@ -408,7 +408,7 @@ impl QueryExecutor {
     /// planner's fixed defaults otherwise — see `optimizer::planner`'s
     /// module doc.
     pub fn explain(&self, sql: &str) -> Result<PhysicalPlan> {
-        match SQLParser::parse(sql)? {
+        match SQLParser::parse_single(sql)? {
             SQLStatement::Select(select) => self.planner.plan_select(&select, &self.stats.read()),
             _ => Err(DatabaseError::ExecutionError("explain() only supports SELECT".to_string())),
         }

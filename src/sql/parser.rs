@@ -204,9 +204,21 @@ pub struct SQLParser;
 impl SQLParser {
     /// Parse a single SQL statement.
     pub fn parse(sql: &str) -> Result<SQLStatement> {
+        Self::parse_statement(sql, false)
+    }
+
+    pub(crate) fn parse_single(sql: &str) -> Result<SQLStatement> {
+        Self::parse_statement(sql, true)
+    }
+
+    fn parse_statement(sql: &str, require_single: bool) -> Result<SQLStatement> {
         let statements = SqlDialectParser::parse_sql(&PostgreSqlDialect {}, sql)
             .or_else(|_| SqlDialectParser::parse_sql(&GenericDialect {}, sql))
             .map_err(|e| DatabaseError::ParseError(e.to_string()))?;
+
+        if require_single && statements.len() > 1 {
+            return Err(DatabaseError::ParseError("Expected a single SQL statement".to_string()));
+        }
 
         let stmt = statements
             .into_iter()
