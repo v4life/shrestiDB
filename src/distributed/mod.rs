@@ -3,6 +3,7 @@
 //! Support for distributed query processing across multiple nodes.
 
 pub mod coordinator;
+pub mod demo;
 pub mod worker;
 pub mod network;
 pub mod partitioner;

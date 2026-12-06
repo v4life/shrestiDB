@@ -8,7 +8,11 @@ use shrestidb::studio::StudioServer;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
+    if let Some(worker) = args.peek().and_then(|arg| arg.strip_prefix("--worker=")) {
+        return shrestidb::distributed::demo::run_worker(worker.parse()?).await;
+    }
+    let mut distributed_demo = false;
     let mut wal_path = "shrestidb.wal".to_string();
     let mut host = std::env::var("HOST")
         .or_else(|_| std::env::var("SHRESTIDB_HOST"))
@@ -20,6 +24,7 @@ async fn main() -> anyhow::Result<()> {
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--distributed-demo" => distributed_demo = true,
             "-h" | "--host" => {
                 if let Some(h) = args.next() {
                     host = h;
@@ -53,7 +58,12 @@ async fn main() -> anyhow::Result<()> {
 
     println!("Initializing ShrestiDB engine...");
     let executor = Arc::new(QueryExecutor::open(&wal_path)?);
-    let studio = Arc::new(StudioServer::new(executor, wal_path));
+    let mut studio = StudioServer::new(executor, wal_path);
+    if distributed_demo {
+        host = "127.0.0.1".to_string();
+        studio = studio.with_distributed_demo();
+    }
+    let studio = Arc::new(studio);
 
     studio.run_on(&host, port).await?;
 

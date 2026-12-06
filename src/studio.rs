@@ -217,6 +217,7 @@ pub struct StudioServer {
     start_time: Instant,
     limiter: Arc<RateLimiter>,
     demo_mode: bool,
+    distributed_demo: bool,
 }
 
 const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><defs><linearGradient id="g" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#38bdf8"/><stop offset="100%" stop-color="#0ea5e9"/></linearGradient></defs><rect width="32" height="32" rx="7" fill="#0f172a"/><ellipse cx="16" cy="8" rx="10" ry="3" fill="none" stroke="#334155" stroke-width="1.5"/><path d="M6 8v5c0 1.7 4.5 3 10 3s10-1.3 10-3V8" fill="none" stroke="#334155" stroke-width="1.5"/><path d="M6 13v5c0 1.7 4.5 3 10 3s10-1.3 10-3v-5" fill="none" stroke="#334155" stroke-width="1.5"/><path d="M17.5 4L9.5 16.5h5.5l-2 11.5 9.5-13.5h-5.5l3-10.5z" fill="url(#g)"/></svg>"##;
@@ -239,7 +240,13 @@ impl StudioServer {
             start_time: Instant::now(),
             limiter: Arc::new(RateLimiter::new(rate_limit, 60)),
             demo_mode,
+            distributed_demo: false,
         }
+    }
+
+    pub fn with_distributed_demo(mut self) -> Self {
+        self.distributed_demo = true;
+        self
     }
 
     pub async fn run(self: Arc<Self>, port: u16) -> anyhow::Result<()> {
@@ -392,7 +399,7 @@ impl StudioServer {
 
         match (method, path) {
             ("GET", "/") | ("GET", "/index.html") | ("HEAD", "/") | ("HEAD", "/index.html") => {
-                let html = get_studio_html(&self.wal_path, self.demo_mode);
+                let html = get_studio_html(&self.wal_path, self.demo_mode, self.distributed_demo);
                 send_response_with_cookie(&mut stream, "200 OK", "text/html; charset=utf-8", html.as_bytes(), set_cookie.as_deref()).await?;
             }
             ("GET", "/health") | ("GET", "/healthz") | ("HEAD", "/health") | ("HEAD", "/healthz") => {
@@ -488,6 +495,16 @@ impl StudioServer {
                 };
                 let json = serde_json::to_string(&payload)?;
                 send_response_with_cookie(&mut stream, status, "application/json", json.as_bytes(), set_cookie.as_deref()).await?;
+            }
+            ("POST", "/api/query/distributed-demo") if self.distributed_demo && client_ip.is_loopback() => {
+                let (status, result) = match crate::distributed::demo::aggregate().await {
+                    Ok(result) => ("200 OK", result),
+                    Err(error) => ("503 Service Unavailable", serde_json::json!({
+                        "error": format!("{error}. Start both local workers and try again. No partial result was returned."),
+                    })),
+                };
+                let json = serde_json::to_string(&result)?;
+                send_response(&mut stream, status, "application/json", json.as_bytes()).await?;
             }
             ("POST", "/api/chat") => {
                 let req: crate::ai::ChatRequest = match serde_json::from_str(body) {
@@ -783,7 +800,8 @@ fn run_quick_benchmark(size: usize) -> BenchmarkResponse {
 
 // ── Embedded Web Studio UI ────────────────────────────────────────────────────
 
-fn get_studio_html(wal_path: &str, demo_mode: bool) -> String {
+fn get_studio_html(wal_path: &str, demo_mode: bool, distributed_demo: bool) -> String {
+    let cluster_visibility = if distributed_demo { "" } else { "hidden" };
     let mut html = format!(r##"<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -835,6 +853,10 @@ fn get_studio_html(wal_path: &str, demo_mode: bool) -> String {
     .tab-content.active {{ display: flex; }}
     #benchTab {{ min-height: 0; overflow-y: auto; }}
     #benchTab > * {{ flex-shrink: 0; }}
+    .tab[hidden] {{ display: none; }}
+    #clusterTab {{ min-height: 0; overflow-y: auto; }}
+    .cluster-work {{ display: flex; flex-wrap: wrap; gap: 12px; padding-top: 12px; }}
+    .cluster-work > div {{ flex: 1 1 170px; }}
 
     /* SQL Editor */
     .editor-card {{ background: var(--bg-panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }}
@@ -934,6 +956,7 @@ fn get_studio_html(wal_path: &str, demo_mode: bool) -> String {
         <div class="tab active" onclick="switchTab('queryTab', this)">SQL Studio</div>
         <div class="tab" onclick="switchTab('aiTab', this)">✨ AI Studio Agent</div>
         <div class="tab" onclick="switchTab('benchTab', this)">Learned Index Benchmark</div>
+        <div class="tab" {cluster_visibility} onclick="switchTab('clusterTab', this)">Distributed Query</div>
       </div>
 
       <!-- Tab 1: SQL Studio -->
@@ -1014,6 +1037,17 @@ fn get_studio_html(wal_path: &str, demo_mode: bool) -> String {
             <button class="btn" style="padding: 8px 16px; align-self: flex-end;" onclick="sendChatMessage()">Send ⏎</button>
           </div>
         </div>
+      </div>
+
+      <div class="tab-content" id="clusterTab">
+        <section class="editor-card" style="padding:16px">
+          <h3>Aggregate two shards</h3>
+          <p>Each worker scans its own sample orders. Studio merges both partial aggregates.</p>
+          <pre style="white-space:pre-wrap;padding:12px 0">SELECT COUNT(*), SUM(amount) FROM orders;</pre>
+          <button class="btn" id="clusterRun" onclick="runDistributedDemo()">Run distributed query</button>
+          <div class="cluster-work" id="clusterWorkers"></div>
+          <p id="clusterResult" role="status" style="padding-top:12px"></p>
+        </section>
       </div>
 
       <!-- Tab 3: Learned Index Benchmark -->
@@ -1519,6 +1553,32 @@ fn get_studio_html(wal_path: &str, demo_mode: bool) -> String {
     // Initial load
     loadTables();
     loadAiInfo();
+    async function runDistributedDemo() {{
+      const button = document.getElementById('clusterRun');
+      const workers = document.getElementById('clusterWorkers');
+      const result = document.getElementById('clusterResult');
+      button.disabled = true;
+      workers.replaceChildren();
+      result.textContent = 'Waiting for both workers…';
+      try {{
+        const response = await fetch('/api/query/distributed-demo', {{ method: 'POST' }});
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || 'Distributed query failed.');
+        for (const worker of data.workers) {{
+          workers.append(planCard(`Worker ${{worker.worker}}`, [
+            `Rows read: ${{worker.rows_read}}`,
+            `Partial count: ${{worker.count}} · Partial sum: ${{worker.sum}}`,
+            `Execution: ${{worker.execution_us}} µs`
+          ]));
+        }}
+        result.textContent = `Merged count: ${{data.count}} · Merged sum: ${{data.sum}} · Coordinator elapsed: ${{data.elapsed_us}} µs`;
+      }} catch (error) {{
+        result.textContent = error.message;
+      }} finally {{
+        button.disabled = false;
+      }}
+    }}
+
     const pgmForm = document.getElementById('pgmDemo');
     const pgmChart = document.getElementById('pgmChart');
     function drawPgm(data, key) {{

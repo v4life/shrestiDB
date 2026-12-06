@@ -72,6 +72,24 @@ Open **[http://localhost:8080/](http://localhost:8080/)**:
 
 ---
 
+### 3. Local distributed query demo
+
+Build Studio with `cargo build --bin shrestidb-studio`, then run one command
+in each of three terminals:
+
+```bash
+./target/debug/shrestidb-studio --worker=1
+./target/debug/shrestidb-studio --worker=2
+./target/debug/shrestidb-studio --distributed-demo --port=8081 --wal=/tmp/shrestidb-distributed-demo.wal
+```
+
+Open http://127.0.0.1:8081 and choose **Distributed Query**. Each worker owns
+an in-memory sample shard and returns a partial count and sum. The coordinator
+only shows a merged result after both workers reply. All three processes run
+on one machine over loopback TCP. The demo does not use the public Studio
+deployment or implement replication or distributed writes. See the
+[architecture notes](ARCHITECTURE.md#26-local-multi-process-query-demo).
+
 ## ⚡ Unified SQL: Relational + Vector Similarity
 
 Query structured relational data and high-dimensional embeddings in a single statement:

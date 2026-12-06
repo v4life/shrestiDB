@@ -204,3 +204,25 @@ flowchart LR
 
 * **Sliding-Window IP Rate Limiter**: Natively tracks request timestamps per client IP in Tokio (`Mutex<HashMap<IpAddr, Vec<Instant>>>`), protecting `/api/query`, `/api/chat`, and `/api/benchmark` against resource exhaustion.
 * **Public Demo Mode (`SHRESTIDB_DEMO_MODE=1`)**: Disallows destructive statements (`DROP TABLE`, `TRUNCATE TABLE`) in public sandbox environments while rendering a visual demo badge in the Web Studio UI.
+
+### 2.6 Local Multi-Process Query Demo
+
+With `--distributed-demo`, Studio acts as a coordinator and sends a fixed,
+read-only aggregate to two separate worker processes over loopback TCP. Each
+worker owns an in-memory shard of the sample orders and runs the same query
+through the ShrestiDB executor.
+
+```mermaid
+flowchart LR
+    Studio["Studio coordinator"] --> W1["Worker 1 · sample shard"]
+    Studio --> W2["Worker 2 · sample shard"]
+    W1 -->|"Partial count and sum"| Merge["Coordinator merge"]
+    W2 -->|"Partial count and sum"| Merge
+```
+
+Studio displays rows read and execution time for each worker. The coordinator
+requires both replies before returning a total; a failed or timed-out worker
+means no merged result. This opt-in demo is separate from SQL Studio's Explain
+flow. It does not implement multi-machine deployment, arbitrary distributed
+SQL, replication, or distributed writes. See the
+[local demo instructions](README.md#3-local-distributed-query-demo).
