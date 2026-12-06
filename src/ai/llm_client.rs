@@ -81,6 +81,12 @@ pub struct LLMClient {
     client: reqwest::Client,
 }
 
+#[derive(Debug)]
+pub enum CompletionError {
+    RateLimited,
+    Unavailable,
+}
+
 impl LLMClient {
     pub fn new(config: LLMConfig) -> Self {
         // Use a generous timeout for local LLM inference on CPU (e.g. big analysis or multi-turn reasoning
@@ -140,7 +146,7 @@ impl LLMClient {
         system_prompt: &str,
         user_message: &str,
         history: &[crate::ai::ChatMessage],
-    ) -> Result<String, String> {
+    ) -> Result<String, CompletionError> {
         let mut messages = Vec::new();
         messages.push(OpenAIMessage {
             role: "system".to_string(),
@@ -163,7 +169,8 @@ impl LLMClient {
             model: self.config.model.clone(),
             messages,
             temperature: self.config.temperature,
-            max_tokens: Some(1024),
+            // Leave headroom under the hosted Groq account's output-token limit.
+            max_tokens: Some(if self.provider_name() == "Groq" { 512 } else { 1024 }),
         };
 
         let url = format!("{}/chat/completions", self.config.endpoint.trim_end_matches('/'));
@@ -176,20 +183,22 @@ impl LLMClient {
             req = req.header("Authorization", format!("Bearer {}", self.config.api_key));
         }
 
-        let resp = req.send().await.map_err(|e| format!("HTTP request failed: {e}"))?;
+        let resp = req.send().await.map_err(|_| CompletionError::Unavailable)?;
 
         if !resp.status().is_success() {
-            let status = resp.status();
-            let err_text = resp.text().await.unwrap_or_default();
-            return Err(format!("Model provider returned error {status}: {err_text}"));
+            return Err(if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                CompletionError::RateLimited
+            } else {
+                CompletionError::Unavailable
+            });
         }
 
-        let data: OpenAIResponse = resp.json().await.map_err(|e| format!("Failed to parse response: {e}"))?;
+        let data: OpenAIResponse = resp.json().await.map_err(|_| CompletionError::Unavailable)?;
 
         data.choices
             .first()
             .map(|c| c.message.content.clone())
-            .ok_or_else(|| "No choices returned by model provider".to_string())
+            .ok_or(CompletionError::Unavailable)
     }
 }
 

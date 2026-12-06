@@ -203,21 +203,28 @@ impl AIAgent {
                 }
                 Err(err) => {
                     let suggestions = schema.tables.iter().map(|t| format!("SELECT * FROM {} LIMIT 5;", t.name)).collect();
+                    let provider = self.llm.provider_name();
+                    let (title, detail, status) = match err {
+                        llm_client::CompletionError::RateLimited => (
+                            "AI Provider Rate Limited",
+                            "The provider rejected the request because it exceeded a usage limit. Try again in a minute or use direct SQL.",
+                            "Rate Limited",
+                        ),
+                        llm_client::CompletionError::Unavailable => (
+                            "AI Provider Offline",
+                            "The provider did not return a usable response. Check the configured endpoint, model, and credentials.",
+                            "Offline",
+                        ),
+                    };
+                    let local_help = if provider == "Ollama" && status == "Offline" {
+                        format!("\n\nStart the configured local model with `ollama run {}` and try again.", self.llm.model_name())
+                    } else {
+                        String::new()
+                    };
                     let response = format!(
-                        "⚠️ **AI Provider Offline**\n\n\
-                         Could not reach **{}** at `{}` (model: `{}`).\n\n\
-                         **Error:**\n```\n{}\n```\n\n\
-                         **To use local AI with Ollama:**\n\
-                         1. Start Ollama with your model in a terminal:\n\
-                         ```bash\n\
-                         ollama run {}\n\
-                         ```\n\
-                         2. Once running, ask your question again!\n\n\
+                        "⚠️ **{title}**\n\n\
+                         **{provider}** (`{}`): {detail}{local_help}\n\n\
                          *Tip: You can also enter direct SQL statements (e.g. `SELECT * FROM accounts;`) here anytime.*",
-                        self.llm.provider_name(),
-                        self.llm.endpoint(),
-                        self.llm.model_name(),
-                        err,
                         self.llm.model_name()
                     );
 
@@ -226,7 +233,7 @@ impl AIAgent {
                         sql: None,
                         results: None,
                         suggestions,
-                        provider: format!("{} (Offline)", self.llm.provider_name()),
+                        provider: format!("{provider} ({status})"),
                     };
                 }
             }
