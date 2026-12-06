@@ -291,13 +291,31 @@ impl StudioServer {
     }
 
     async fn handle_connection(&self, mut stream: TcpStream, client_ip: IpAddr) -> anyhow::Result<()> {
+        const MAX_HEADERS: usize = 16 * 1024;
+        const MAX_BODY: usize = 1024 * 1024;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let mut buffer = [0u8; 8192];
-        let bytes_read = stream.read(&mut buffer).await?;
-        if bytes_read == 0 {
-            return Ok(());
-        }
+        let mut request = Vec::new();
+        let header_end = loop {
+            if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+                .or_else(|| request.windows(2).position(|w| w == b"\n\n").map(|i| i + 2))
+            {
+                if end <= MAX_HEADERS {
+                    break end;
+                }
+            }
+            if request.len() >= MAX_HEADERS {
+                send_response(&mut stream, "431 Request Header Fields Too Large", "text/plain", b"Request headers too large").await?;
+                return Ok(());
+            }
+            let count = tokio::time::timeout_at(deadline, stream.read(&mut buffer)).await??;
+            if count == 0 {
+                return Ok(());
+            }
+            request.extend_from_slice(&buffer[..count]);
+        };
 
-        let request_str = String::from_utf8_lossy(&buffer[..bytes_read]);
+        let request_str = String::from_utf8_lossy(&request[..header_end]);
         let mut lines = request_str.lines();
         let request_line = match lines.next() {
             Some(line) => line,
@@ -343,14 +361,34 @@ impl StudioServer {
             }
         }
 
-        // Find body if present (split on \r\n\r\n or \n\n)
-        let body = if let Some(idx) = request_str.find("\r\n\r\n") {
-            &request_str[idx + 4..]
-        } else if let Some(idx) = request_str.find("\n\n") {
-            &request_str[idx + 2..]
-        } else {
-            ""
-        };
+        let mut content_length = None;
+        for (name, value) in lines.filter_map(|line| line.split_once(':')) {
+            if name.eq_ignore_ascii_case("transfer-encoding") {
+                send_response(&mut stream, "501 Not Implemented", "text/plain", b"Transfer-Encoding is not supported").await?;
+                return Ok(());
+            }
+            if name.eq_ignore_ascii_case("content-length") {
+                match value.trim().parse::<usize>() {
+                    Ok(length) if content_length.is_none() => content_length = Some(length),
+                    _ => {
+                        send_response(&mut stream, "400 Bad Request", "text/plain", b"Invalid Content-Length").await?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let body_length = content_length.unwrap_or(0);
+        if body_length > MAX_BODY {
+            send_response(&mut stream, "413 Payload Too Large", "text/plain", b"Request body too large").await?;
+            return Ok(());
+        }
+        // Keep the header buffer borrowed by method/path separate from the body.
+        let buffered = (request.len() - header_end).min(body_length);
+        let mut body_bytes = request[header_end..header_end + buffered].to_vec();
+        body_bytes.resize(body_length, 0);
+        tokio::time::timeout_at(deadline, stream.read_exact(&mut body_bytes[buffered..])).await??;
+        let body_text = String::from_utf8_lossy(&body_bytes);
+        let body = body_text.as_ref();
 
         match (method, path) {
             ("GET", "/") | ("GET", "/index.html") | ("HEAD", "/") | ("HEAD", "/index.html") => {
@@ -760,6 +798,10 @@ fn get_studio_html(wal_path: &str, demo_mode: bool) -> String {
     /* Results */
     .results-card {{ flex: 1; background: var(--bg-panel); border: 1px solid var(--border); border-radius: 8px; display: flex; flex-direction: column; overflow: hidden; }}
     #queryPlan[hidden] {{ display: none; }}
+    .plan-dialog {{ width: min(960px, calc(100% - 24px)); height: calc(100% - 24px); max-height: none; margin: auto; padding: 0; color: inherit; background: var(--bg-panel); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }}
+    .plan-dialog[open] {{ display: flex; flex-direction: column; }}
+    .plan-dialog::backdrop {{ background: rgb(0 0 0 / 65%); }}
+    .plan-dialog .table-container {{ min-height: 0; }}
     .plan-summary {{ padding: 0 14px; color: var(--text-muted); }}
     .plan-tree {{ padding: 0 14px 14px; }}
     .plan-node {{ width: fit-content; max-width: 100%; padding: 8px 12px; border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 6px; overflow-wrap: anywhere; }}
@@ -858,12 +900,21 @@ fn get_studio_html(wal_path: &str, demo_mode: bool) -> String {
         </div>
 
         <section class="results-card" id="queryPlan" aria-label="Query Plan Inspector" hidden>
-          <div class="results-header">Query Plan Inspector</div>
-          <div class="table-container">
+          <div class="results-header">
+            <span>Query Plan Inspector</span>
+            <button type="button" class="btn" id="expandQueryPlan" aria-haspopup="dialog" onclick="expandPlan()" disabled>Expand</button>
+          </div>
+          <div class="table-container" id="queryPlanContent">
             <p id="queryPlanOutput" class="plan-summary" role="status"></p>
             <div id="queryPlanTree" class="plan-tree"></div>
           </div>
         </section>
+        <dialog class="plan-dialog" id="queryPlanDialog" aria-labelledby="queryPlanDialogTitle">
+          <div class="results-header">
+            <span id="queryPlanDialogTitle">Query Plan Inspector</span>
+            <form method="dialog"><button class="btn" autofocus>Close</button></form>
+          </div>
+        </dialog>
 
         <div class="results-card">
           <div class="results-header">
@@ -1028,11 +1079,24 @@ fn get_studio_html(wal_path: &str, demo_mode: bool) -> String {
       if (upstream) tree.replaceChildren(upstream);
     }}
 
+    function expandPlan() {{
+      const dialog = document.getElementById('queryPlanDialog');
+      dialog.append(document.getElementById('queryPlanContent'));
+      dialog.showModal();
+    }}
+
+    document.getElementById('queryPlanDialog').addEventListener('close', () => {{
+      document.getElementById('queryPlan').append(document.getElementById('queryPlanContent'));
+      document.getElementById('expandQueryPlan').focus();
+    }});
+
     async function explainQuery() {{
       const sql = document.getElementById('sqlInput').value.trim();
       const button = document.getElementById('explainButton');
       const output = document.getElementById('queryPlanOutput');
       const tree = document.getElementById('queryPlanTree');
+      const expandButton = document.getElementById('expandQueryPlan');
+      expandButton.disabled = true;
       tree.replaceChildren();
       document.getElementById('queryPlan').hidden = false;
       if (!sql) {{
@@ -1053,6 +1117,7 @@ fn get_studio_html(wal_path: &str, demo_mode: bool) -> String {
         if (!res.ok) throw new Error(data.error || 'Could not explain the query.');
         const plan = data.plan;
         renderPlanTree(tree, plan.nodes);
+        expandButton.disabled = false;
         output.textContent = `Query not executed · Estimated output rows: ${{plan.estimated_rows}} · Estimated cost: ${{plan.estimated_cost ?? 'unavailable'}}`;
       }} catch (error) {{
         output.textContent = 'Explain failed: ' + error.message;
