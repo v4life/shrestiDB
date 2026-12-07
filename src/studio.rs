@@ -500,7 +500,7 @@ impl StudioServer {
                 let (status, result) = match crate::distributed::demo::aggregate().await {
                     Ok(result) => ("200 OK", result),
                     Err(error) => ("503 Service Unavailable", serde_json::json!({
-                        "error": format!("{error}. Start both local workers and try again. No partial result was returned."),
+                        "error": format!("{error}. All workers must respond. No partial result was returned."),
                     })),
                 };
                 let json = serde_json::to_string(&result)?;
@@ -855,8 +855,27 @@ fn get_studio_html(wal_path: &str, demo_mode: bool, distributed_demo: bool) -> S
     #benchTab > * {{ flex-shrink: 0; }}
     .tab[hidden] {{ display: none; }}
     #clusterTab {{ min-height: 0; overflow-y: auto; }}
-    .cluster-work {{ display: flex; flex-wrap: wrap; gap: 12px; padding-top: 12px; }}
-    .cluster-work > div {{ flex: 1 1 170px; }}
+    .cluster-work:not(:empty) {{ padding-top: 16px; }}
+    .cluster-root {{ display: grid; justify-items: center; }}
+    .cluster-root > .plan-node {{ text-align: center; }}
+    .cluster-branches {{ --branch-line: var(--text-muted); display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); width: 100%; list-style: none; position: relative; padding-top: 16px; }}
+    .cluster-branches:not(:empty)::before {{ content: ''; position: absolute; left: 50%; top: 0; height: 16px; border-left: 1px solid var(--branch-line); }}
+    .cluster-branches > li {{ position: relative; padding: 16px 4px 0; }}
+    .cluster-branches > li::before {{ content: ''; position: absolute; top: 0; left: 0; right: 0; border-top: 1px solid var(--branch-line); }}
+    .cluster-branches > li:first-child::before {{ left: 50%; }}
+    .cluster-branches > li:last-child::before {{ right: 50%; }}
+    .cluster-branches > li::after {{ content: ''; position: absolute; top: 0; left: 50%; height: 16px; border-left: 1px solid var(--branch-line); }}
+    .cluster-branches > li:only-child::before {{ display: none; }}
+    .cluster-branches .plan-node {{ width: 100%; }}
+    @media (max-width: 680px) {{
+      .cluster-root {{ justify-items: start; }}
+      .cluster-branches {{ display: block; width: calc(100% - 12px); margin-left: 12px; padding: 0; border-left: 1px solid var(--branch-line); }}
+      .cluster-branches:not(:empty)::before, .cluster-branches > li::after {{ display: none; }}
+      .cluster-branches > li {{ padding: 10px 0 0 16px; }}
+      .cluster-branches > li::before,
+      .cluster-branches > li:first-child::before,
+      .cluster-branches > li:last-child::before {{ top: 25px; left: 0; right: auto; width: 16px; }}
+    }}
 
     /* SQL Editor */
     .editor-card {{ background: var(--bg-panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }}
@@ -882,7 +901,8 @@ fn get_studio_html(wal_path: &str, demo_mode: bool, distributed_demo: bool) -> S
     .plan-dialog::backdrop {{ background: rgb(0 0 0 / 65%); }}
     .plan-dialog .table-container {{ min-height: 0; }}
     .plan-summary {{ padding: 0 14px; color: var(--text-muted); }}
-    .plan-tree {{ padding: 0 14px 14px; }}
+    .plan-tree {{ padding: 0 14px 14px; overflow-x: auto; }}
+    .sql-plan-root {{ min-width: min(100%, 640px); width: max-content; margin-inline: auto; }}
     .plan-node {{ width: fit-content; max-width: 100%; padding: 8px 12px; border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 6px; overflow-wrap: anywhere; }}
     .plan-node-detail {{ margin-top: 3px; font-size: 0.85rem; }}
     .plan-inputs {{ list-style: none; margin: 0 0 0 10px; padding: 0 0 0 17px; border-left: 1px solid var(--border); }}
@@ -1041,10 +1061,13 @@ fn get_studio_html(wal_path: &str, demo_mode: bool, distributed_demo: bool) -> S
 
       <div class="tab-content" id="clusterTab">
         <section class="editor-card" style="padding:16px">
-          <h3>Aggregate two shards</h3>
-          <p>Each worker scans its own sample orders. Studio merges both partial aggregates.</p>
+          <h3>Aggregate three shards</h3>
+          <p>Three worker processes on one machine scan separate sample shards. Studio merges their partial aggregates.</p>
           <pre style="white-space:pre-wrap;padding:12px 0">SELECT COUNT(*), SUM(amount) FROM orders;</pre>
-          <button class="btn" id="clusterRun" onclick="runDistributedDemo()">Run distributed query</button>
+          <div class="query-actions">
+            <button class="btn" id="clusterExplain" onclick="runDistributedDemo(false)">Explain</button>
+            <button class="btn" id="clusterRun" onclick="runDistributedDemo(true)">Explain Analyze</button>
+          </div>
           <div class="cluster-work" id="clusterWorkers"></div>
           <p id="clusterResult" role="status" style="padding-top:12px"></p>
         </section>
@@ -1185,9 +1208,10 @@ fn get_studio_html(wal_path: &str, demo_mode: bool, distributed_demo: bool) -> S
         const rows = step.rows != null ? `Estimated rows: ${{step.rows}}`
           : step.left_rows != null ? `Estimated input rows: ${{step.left_rows}} × ${{step.right_rows}}` : '';
         const branch = document.createElement('div');
+        branch.className = 'cluster-root';
         branch.append(planCard(name, [detail, rows]));
         const inputs = document.createElement('ul');
-        inputs.className = 'plan-inputs';
+        inputs.className = 'cluster-branches';
         const right = name === 'Join'
           ? planCard('Right input', [step.right_table, `Estimated rows: ${{step.right_rows}}`])
           : null;
@@ -1199,7 +1223,10 @@ fn get_studio_html(wal_path: &str, demo_mode: bool, distributed_demo: bool) -> S
         if (inputs.childElementCount) branch.append(inputs);
         upstream = branch;
       }}
-      if (upstream) tree.replaceChildren(upstream);
+      if (upstream) {{
+        upstream.classList.add('sql-plan-root');
+        tree.replaceChildren(upstream);
+      }}
     }}
 
     function expandPlan() {{
@@ -1553,29 +1580,50 @@ fn get_studio_html(wal_path: &str, demo_mode: bool, distributed_demo: bool) -> S
     // Initial load
     loadTables();
     loadAiInfo();
-    async function runDistributedDemo() {{
+    async function runDistributedDemo(analyze) {{
       const button = document.getElementById('clusterRun');
+      const explain = document.getElementById('clusterExplain');
       const workers = document.getElementById('clusterWorkers');
       const result = document.getElementById('clusterResult');
-      button.disabled = true;
       workers.replaceChildren();
-      result.textContent = 'Waiting for both workers…';
+      const root = document.createElement('div');
+      root.className = 'cluster-root';
+      const merge = planCard('Coordinator merge', ['Combine partial COUNT and SUM']);
+      const branches = document.createElement('ul');
+      branches.className = 'cluster-branches';
+      branches.setAttribute('aria-label', 'Worker inputs');
+      root.append(merge, branches);
+      workers.append(root);
+      const addWorker = (id, details) => {{
+        const item = document.createElement('li');
+        item.append(planCard('Worker ' + id, ['Scan shard → partial aggregate', ...details]));
+        branches.append(item);
+      }};
+      if (!analyze) {{
+        for (const id of {cluster_workers}) addWorker(id, []);
+        result.textContent = 'Plan only. No workers contacted.';
+        return;
+      }}
+      button.disabled = true;
+      explain.disabled = true;
+      result.textContent = 'Waiting for all workers…';
       try {{
         const response = await fetch('/api/query/distributed-demo', {{ method: 'POST' }});
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || 'Distributed query failed.');
         for (const worker of data.workers) {{
-          workers.append(planCard(`Worker ${{worker.worker}}`, [
+          addWorker(worker.worker, [
             `Rows read: ${{worker.rows_read}}`,
             `Partial count: ${{worker.count}} · Partial sum: ${{worker.sum}}`,
             `Execution: ${{worker.execution_us}} µs`
-          ]));
+          ]);
         }}
         result.textContent = `Merged count: ${{data.count}} · Merged sum: ${{data.sum}} · Coordinator elapsed: ${{data.elapsed_us}} µs`;
       }} catch (error) {{
         result.textContent = error.message;
       }} finally {{
         button.disabled = false;
+        explain.disabled = false;
       }}
     }}
 
@@ -1647,7 +1695,7 @@ fn get_studio_html(wal_path: &str, demo_mode: bool, distributed_demo: bool) -> S
   </script>
 </body>
 </html>
-"##, wal_path = wal_path, VERSION = VERSION);
+"##, wal_path = wal_path, VERSION = VERSION, cluster_workers = serde_json::json!(crate::distributed::demo::WORKERS));
 
     if demo_mode {
         html = html.replace(

@@ -1,4 +1,4 @@
-//! Loopback-only scatter/gather demo with two independently owned sample shards.
+//! Loopback-only scatter/gather demo over independently owned sample shards.
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -12,6 +12,7 @@ use tokio::time::timeout;
 use crate::execution::{catalog::Catalog, QueryExecutor};
 
 pub const QUERY: &str = "SELECT COUNT(*), SUM(amount) FROM orders";
+pub const WORKERS: [u8; 3] = [1, 2, 3];
 const TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_REPLY: u64 = 1024;
 
@@ -32,7 +33,8 @@ pub async fn run_worker(worker: u8) -> Result<()> {
     let values = match worker {
         1 => "(1, 30), (3, 70), (5, 120)",
         2 => "(2, 40), (4, 90), (6, 150)",
-        _ => bail!("Worker must be 1 or 2"),
+        3 => "(7, 50), (8, 110), (9, 140)",
+        _ => bail!("Worker must be 1, 2, or 3"),
     };
     let executor = QueryExecutor::new(Catalog::new());
     executor.execute_sql("CREATE TABLE orders (id INT PRIMARY KEY, amount INT)")?;
@@ -90,17 +92,27 @@ async fn fetch_partial(worker: u8) -> Result<Partial> {
 
 pub async fn aggregate() -> Result<serde_json::Value> {
     let start = Instant::now();
-    let (one, two) = tokio::try_join!(
-        async { timeout(TIMEOUT, fetch_partial(1)).await.context("Worker 1 timed out")? },
-        async { timeout(TIMEOUT, fetch_partial(2)).await.context("Worker 2 timed out")? },
-    )?;
-    let count = one.count.checked_add(two.count).context("COUNT overflow")?;
-    let sum = one.sum + two.sum;
+    let mut pending = tokio::task::JoinSet::new();
+    for worker in WORKERS {
+        pending.spawn(async move {
+            timeout(TIMEOUT, fetch_partial(worker)).await
+                .with_context(|| format!("Worker {worker} timed out"))?
+        });
+    }
+    let mut workers = Vec::with_capacity(WORKERS.len());
+    while let Some(reply) = pending.join_next().await {
+        workers.push(reply??);
+    }
+    workers.sort_by_key(|reply| reply.worker);
+    let count = workers.iter().try_fold(0u64, |total, reply| {
+        total.checked_add(reply.count).context("COUNT overflow")
+    })?;
+    let sum: f64 = workers.iter().map(|reply| reply.sum).sum();
     if !sum.is_finite() {
         bail!("SUM is not finite");
     }
     Ok(serde_json::json!({
         "count": count, "sum": sum, "elapsed_us": start.elapsed().as_micros(),
-        "workers": [one, two],
+        "workers": workers,
     }))
 }

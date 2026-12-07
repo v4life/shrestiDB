@@ -208,7 +208,7 @@ flowchart LR
 ### 2.6 Local Multi-Process Query Demo
 
 With `--distributed-demo`, Studio acts as a coordinator and sends a fixed,
-read-only aggregate to two separate worker processes over loopback TCP. Each
+read-only aggregate to three separate worker processes over loopback TCP. Each
 worker owns an in-memory shard of the sample orders and runs the same query
 through the ShrestiDB executor.
 
@@ -216,12 +216,14 @@ through the ShrestiDB executor.
 flowchart LR
     Studio["Studio coordinator"] --> W1["Worker 1 · sample shard"]
     Studio --> W2["Worker 2 · sample shard"]
+    Studio --> W3["Worker 3 · sample shard"]
     W1 -->|"Partial count and sum"| Merge["Coordinator merge"]
     W2 -->|"Partial count and sum"| Merge
+    W3 -->|"Partial count and sum"| Merge
 ```
 
 Studio displays rows read and execution time for each worker. The coordinator
-requires both replies before returning a total; a failed or timed-out worker
+requires all three replies before returning a total; a failed or timed-out worker
 means no merged result. This opt-in demo is separate from SQL Studio's Explain
 flow. It does not implement multi-machine deployment, arbitrary distributed
 SQL, replication, or distributed writes. See the
